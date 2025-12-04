@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Deteksi Tong Sampah (JS & OpenCV)</title>
+    <style>
+        body { font-family: sans-serif; max-width: 800px; margin: 20px auto; padding: 20px; text-align: center; }
+        .container { border: 2px dashed #ccc; padding: 20px; margin-top: 20px; border-radius: 10px; }
+        canvas { max-width: 100%; height: auto; border: 1px solid #ddd; margin-top: 10px; }
+        #status { font-weight: bold; margin: 10px 0; padding: 10px; border-radius: 5px; }
+        .loading { color: orange; }
+        .ready { color: green; }
+        .full { background-color: #ffebee; color: #c62828; border: 1px solid #c62828; }
+        .empty { background-color: #e3f2fd; color: #1565c0; border: 1px solid #1565c0; }
+        input[type="file"] { margin: 10px 0; }
+        
+        /* Sembunyikan gambar asli, kita hanya butuh canvas */
+        #imageSrc { display: none; }
+    </style>
+</head>
+<body>
+
+    <h1>Deteksi Tong Sampah & Isinya</h1>
+    <p>Upload gambar tong sampah untuk mendeteksi apakah Kosong atau Penuh berdasarkan kepadatan tekstur.</p>
+
+    <div id="cvStatus" class="loading">⏳ Sedang memuat library OpenCV.js... (Mohon tunggu)</div>
+
+    <div class="container">
+        <input type="file" id="fileInput" accept="image/*" disabled />
+        
+        <div id="resultText" style="display: none;">
+            <h3>Hasil Analisis:</h3>
+            <div id="binStatus" style="font-size: 1.2em;">-</div>
+            <p id="details" style="font-size: 0.9em; color: #666;"></p>
+        </div>
+
+        <!-- Tempat menampilkan gambar hasil -->
+        <canvas id="canvasOutput"></canvas>
+    </div>
+
+    <!-- Elemen img tersembunyi untuk memuat sumber gambar -->
+    <img id="imageSrc" alt="No Image" />
+
+    <!-- Load OpenCV.js dari CDN -->
+    <script async src="https://docs.opencv.org/4.8.0/opencv.js" onload="onOpenCvReady()" type="text/javascript"></script>
+
+    <script type="text/javascript">
+        let imgElement = document.getElementById('imageSrc');
+        let inputElement = document.getElementById('fileInput');
+        let canvasOutput = document.getElementById('canvasOutput');
+        let statusDiv = document.getElementById('cvStatus');
+        let binStatusDiv = document.getElementById('binStatus');
+        let detailsDiv = document.getElementById('details');
+        let resultTextDiv = document.getElementById('resultText');
+
+        // 1. Inisialisasi Saat OpenCV Siap
+        function onOpenCvReady() {
+            statusDiv.innerHTML = "✅ OpenCV Siap! Silakan upload gambar.";
+            statusDiv.className = "ready";
+            inputElement.disabled = false;
+        }
+
+        // 2. Event Listener saat user upload file
+        inputElement.addEventListener('change', (e) => {
+            if(e.target.files.length === 0) return;
+            
+            resultTextDiv.style.display = 'none';
+            imgElement.src = URL.createObjectURL(e.target.files[0]);
+        }, false);
+
+        // 3. Proses gambar saat gambar selesai dimuat ke elemen <img>
+        imgElement.onload = function() {
+            processImage();
+        };
+
+        function processImage() {
+            // --- LOAD GAMBAR KE OPENCV ---
+            let src = cv.imread(imgElement);
+            let dst = src.clone(); // Gambar untuk output visual
+            let gray = new cv.Mat();
+            
+            // --- PREPROCESSING (Sama seperti Python) ---
+            // Ubah ke Grayscale
+            cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY, 0);
+            
+            // Blur untuk kurangi noise
+            let ksize = new cv.Size(5, 5);
+            cv.GaussianBlur(gray, gray, ksize, 0, 0, cv.BORDER_DEFAULT);
+
+            // Canny Edge Detection (Deteksi Tepi)
+            let edges = new cv.Mat();
+            cv.Canny(gray, edges, 50, 150, 3, false);
+
+            // Dilasi (Menebalkan garis agar kontur menyambung)
+            let kernel = cv.Mat.ones(5, 5, cv.CV_8U);
+            let dilated = new cv.Mat();
+            cv.dilate(edges, dilated, kernel, new cv.Point(-1, -1), 1, cv.BORDER_CONSTANT, cv.morphologyDefaultBorderValue());
+
+            // --- DETEKSI KONTUR (Mencari Bentuk Tong) ---
+            let contours = new cv.MatVector();
+            let hierarchy = new cv.Mat();
+            cv.findContours(dilated, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+            if (contours.size() === 0) {
+                alert("Tidak ada objek yang terdeteksi.");
+                cleanUp(src, dst, gray, edges, dilated, kernel, contours, hierarchy);
+                return;
+            }
+
+            // Cari kontur terbesar
+            let maxArea = 0;
+            let maxContourIndex = -1;
+            for (let i = 0; i < contours.size(); ++i) {
+                let area = cv.contourArea(contours.get(i));
+                if (area > maxArea) {
+                    maxArea = area;
+                    maxContourIndex = i;
+                }
+            }
+
+            // Validasi ukuran minimal
+            if (maxArea < 1000) {
+                binStatusDiv.innerText = "Objek terlalu kecil / tidak jelas.";
+                binStatusDiv.className = "";
+                cv.imshow('canvasOutput', src); 
+                cleanUp(src, dst, gray, edges, dilated, kernel, contours, hierarchy);
+                return;
+            }
+
+            // Ambil Bounding Rect dari kontur terbesar
+            let cnt = contours.get(maxContourIndex);
+            let rect = cv.boundingRect(cnt); // x, y, width, height
+
+            // Gambar kotak di sekeliling tong sampah (Hijau)
+            let colorGreen = new cv.Scalar(0, 255, 0, 255);
+            let point1 = new cv.Point(rect.x, rect.y);
+            let point2 = new cv.Point(rect.x + rect.width, rect.y + rect.height);
+            cv.rectangle(dst, point1, point2, colorGreen, 2, cv.LINE_AA, 0);
+
+            // --- DETEKSI ISI (ROI ANALYSIS) ---
+            // Tentukan Region of Interest (ROI) di tengah tong
+            let paddingX = Math.floor(rect.width * 0.25);
+            let paddingY = Math.floor(rect.height * 0.25);
+
+            let roiX = rect.x + paddingX;
+            let roiY = rect.y + paddingY;
+            let roiW = rect.width - (2 * paddingX);
+            let roiH = rect.height - (2 * paddingY);
+
+            // Buat rectangle ROI untuk visualisasi (Kuning)
+            let colorYellow = new cv.Scalar(255, 255, 0, 255);
+            let roiP1 = new cv.Point(roiX, roiY);
+            let roiP2 = new cv.Point(roiX + roiW, roiY + roiH);
+            cv.rectangle(dst, roiP1, roiP2, colorYellow, 1, cv.LINE_AA, 0);
+
+            // Crop area ROI dari gambar Grayscale
+            let roiRect = new cv.Rect(roiX, roiY, roiW, roiH);
+            let roiMat = gray.roi(roiRect);
+
+            // Hitung Kepadatan Tepi (Edge Density) di ROI
+            let roiEdges = new cv.Mat();
+            cv.Canny(roiMat, roiEdges, 50, 150);
+            
+            let totalPixels = roiW * roiH;
+            let whitePixels = cv.countNonZero(roiEdges);
+            let messinessRatio = whitePixels / totalPixels;
+
+            // Threshold (Ambang Batas)
+            // > 5% area berupa garis-garis kasar = Berisi
+            let THRESHOLD = 0.05; 
+            let statusText = "";
+            let cssClass = "";
+
+            if (messinessRatio > THRESHOLD) {
+                statusText = "BERISI / PENUH";
+                cssClass = "full";
+            } else {
+                statusText = "KOSONG";
+                cssClass = "empty";
+            }
+
+            // --- TAMPILKAN HASIL ---
+            resultTextDiv.style.display = 'block';
+            binStatusDiv.innerText = statusText;
+            binStatusDiv.className = cssClass;
+            detailsDiv.innerText = `Rasio Tekstur/Noise: ${(messinessRatio * 100).toFixed(2)}% (Threshold: ${(THRESHOLD * 100)}%)`;
+
+            // Tampilkan gambar output ke Canvas
+            cv.imshow('canvasOutput', dst);
+
+            // --- BERSIH MEMORY (PENTING di JS) ---
+            // Objek OpenCV.js harus dihapus manual untuk mencegah memory leak
+            cleanUp(src, dst, gray, edges, dilated, kernel, contours, hierarchy, roiMat, roiEdges);
+        }
+
+        // Fungsi helper untuk menghapus memori
+        function cleanUp(...mats) {
+            for (let mat of mats) {
+                if (mat && !mat.isDeleted()) {
+                    mat.delete();
+                }
+            }
+        }
+    </script>
+</body>
+</html>
