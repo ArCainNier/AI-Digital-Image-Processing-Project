@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Bin Detector Mobile</title>
+    <style>
+        body { 
+            font-family: sans-serif; 
+            background: #111; 
+            color: white; 
+            margin: 0;
+            padding: 10px;
+            display: flex;
+            flex-direction: column; 
+            align-items: center; 
+        }
+        h2 { margin: 5px 0 10px 0; font-size: 1.2rem; text-align: center; }
+        
+        .container { 
+            position: relative; 
+            width: 100%;
+            max-width: 640px;
+            margin-bottom: 10px;
+        }
+
+        /* Agar video dan canvas pas di layar HP */
+        video { display: none; } 
+        canvas { 
+            width: 100%; 
+            height: auto; 
+            border: 2px solid #555; 
+            background: #000; 
+            border-radius: 8px;
+        }
+        
+        /* Status Box yang besar agar mudah dibaca di HP */
+        .status-box {
+            width: 90%;
+            padding: 15px;
+            font-size: 1.1em;
+            font-weight: bold;
+            text-align: center;
+            border-radius: 8px;
+            background: #333;
+            margin-bottom: 15px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+        }
+
+        .controls { 
+            background: #222; 
+            padding: 15px; 
+            border-radius: 8px; 
+            width: 90%; 
+            max-width: 640px; 
+            border: 1px solid #444;
+        }
+        
+        /* Slider yang lebih mudah digeser pakai jari */
+        .control-group { display: flex; align-items: center; margin-bottom: 12px; }
+        label { width: 70px; font-size: 0.9em; }
+        input[type=range] { flex-grow: 1; height: 25px; }
+        span { width: 35px; text-align: right; font-size: 0.9em; margin-left: 5px; }
+
+        .loading { 
+            color: yellow; 
+            font-weight: bold; 
+            text-align: center;
+            padding: 20px;
+            border: 1px dashed yellow;
+        }
+        
+        button {
+            padding: 10px 20px;
+            background: #007bff;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            font-size: 1rem;
+            margin-bottom: 10px;
+            cursor: pointer;
+        }
+    </style>
+</head>
+<body>
+
+    <h2>Deteksi Tong Sampah (Mobile)</h2>
+    
+    <div id="loadingText" class="loading">
+        Memuat OpenCV... (5-10MB)<br>Pastikan sinyal bagus.
+    </div>
+
+    <!-- Tombol Mulai (Browser HP butuh interaksi user dulu untuk akses kamera) -->
+    <button id="startBtn" style="display:none;" onclick="startCamera()">Buka Kamera Belakang</button>
+
+    <div class="container">
+        <!-- Playsinline penting untuk iPhone agar tidak fullscreen otomatis -->
+        <video id="videoInput" playsinline webkit-playsinline></video>
+        <canvas id="canvasOutput"></canvas>
+    </div>
+
+    <div class="status-box" id="statusText">Siap...</div>
+
+    <div class="controls">
+        <div style="display:flex; justify-content:space-between; margin-bottom:10px;">
+            <h3>Kalibrasi Warna</h3>
+            <div>
+                <input type="checkbox" id="showMask" style="transform: scale(1.5);"> 
+                <label for="showMask" style="width:auto; margin-left:5px;">Debug</label>
+            </div>
+        </div>
+        
+        <div class="control-group">
+            <label>Hue Min</label>
+            <input type="range" id="lowH" min="0" max="179" value="35">
+            <span id="valLowH">35</span>
+        </div>
+        <div class="control-group">
+            <label>Hue Max</label>
+            <input type="range" id="highH" min="0" max="179" value="85">
+            <span id="valHighH">85</span>
+        </div>
+        <div class="control-group">
+            <label>Sat Min</label>
+            <input type="range" id="lowS" min="0" max="255" value="50">
+            <span id="valLowS">50</span>
+        </div>
+        <div class="control-group">
+            <label>Val Min</label>
+            <input type="range" id="lowV" min="0" max="255" value="50">
+            <span id="valLowV">50</span>
+        </div>
+    </div>
+
+    <script async src="https://docs.opencv.org/4.5.4/opencv.js" onload="onOpenCvReady();" type="text/javascript"></script>
+
+    <script>
+        let video = document.getElementById('videoInput');
+        let canvas = document.getElementById('canvasOutput');
+        let ctx = canvas.getContext('2d');
+        let statusText = document.getElementById('statusText');
+        let startBtn = document.getElementById('startBtn');
+        let loadingText = document.getElementById('loadingText');
+        
+        let streaming = false;
+        let stream = null;
+        let cap = null;
+
+        // Slider Setup
+        let trackbars = {
+            lowH: document.getElementById('lowH'),
+            highH: document.getElementById('highH'),
+            lowS: document.getElementById('lowS'),
+            lowV: document.getElementById('lowV'),
+            showMask: document.getElementById('showMask')
+        };
+
+        for (let key in trackbars) {
+            if(key === 'showMask') continue;
+            trackbars[key].oninput = function() {
+                document.getElementById('val' + key.charAt(0).toUpperCase() + key.slice(1)).innerText = this.value;
+            }
+        }
+
+        function onOpenCvReady() {
+            loadingText.style.display = 'none';
+            // Tampilkan tombol mulai (User gesture required on mobile)
+            startBtn.style.display = 'block';
+        }
+
+        function startCamera() {
+            startBtn.style.display = 'none';
+            statusText.innerText = "Meminta izin kamera...";
+            
+            // KONFIGURASI KHUSUS HP
+            const constraints = {
+                audio: false,
+                video: {
+                    facingMode: "environment", // MEMAKSA KAMERA BELAKANG
+                    width: { ideal: 640 },     // Resolusi Ideal (Jgn terlalu tinggi agar tidak lag)
+                    height: { ideal: 480 }
+                }
+            };
+
+            navigator.mediaDevices.getUserMedia(constraints)
+                .then(function(s) {
+                    stream = s;
+                    video.srcObject = stream;
+                    video.play();
+                })
+                .catch(function(err) {
+                    console.log("Error: " + err);
+                    alert("Gagal akses kamera! Pastikan:\n1. Website menggunakan HTTPS (Gembok)\n2. Izin kamera diberikan.");
+                    statusText.innerText = "Error Akses Kamera";
+                    startBtn.style.display = 'block';
+                });
+
+            video.addEventListener('canplay', function(ev){
+                if (!streaming) {
+                    // Set ukuran canvas sesuai ukuran video asli dari kamera HP
+                    video.width = video.videoWidth;
+                    video.height = video.videoHeight;
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    
+                    cap = new cv.VideoCapture(video);
+                    streaming = true;
+                    statusText.innerText = "Mendeteksi...";
+                    processVideo();
+                }
+            }, false);
+        }
+
+        function processVideo() {
+            if (!streaming) return;
+
+            try {
+                let src = new cv.Mat(video.height, video.width, cv.CV_8UC4);
+                let hsv = new cv.Mat();
+                let mask = new cv.Mat();
+                let hierarchy = new cv.Mat();
+                let contours = new cv.MatVector();
+
+                cap.read(src);
+
+                cv.cvtColor(src, hsv, cv.COLOR_RGBA2RGB);
+                cv.cvtColor(hsv, hsv, cv.COLOR_RGB2HSV);
+
+                let low = new cv.Mat(hsv.rows, hsv.cols, hsv.type(), [parseInt(trackbars.lowH.value), parseInt(trackbars.lowS.value), parseInt(trackbars.lowV.value), 0]);
+                let high = new cv.Mat(hsv.rows, hsv.cols, hsv.type(), [parseInt(trackbars.highH.value), 255, 255, 255]);
+
+                cv.inRange(hsv, low, high, mask);
+
+                // Morphological Opening & Closing (Membersihkan bintik-bintik)
+                let M = cv.Mat.ones(5, 5, cv.CV_8U);
+                cv.morphologyEx(mask, mask, cv.MORPH_OPEN, M);
+                cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, M);
+
+                if (trackbars.showMask.checked) {
+                    cv.imshow('canvasOutput', mask);
+                    src.delete(); hsv.delete(); low.delete(); high.delete(); mask.delete(); M.delete(); hierarchy.delete(); contours.delete();
+                    requestAnimationFrame(processVideo);
+                    return;
+                }
+
+                cv.findContours(mask, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+                let maxArea = 0;
+                let maxCntIndex = -1;
+
+                for (let i = 0; i < contours.size(); ++i) {
+                    let cnt = contours.get(i);
+                    let area = cv.contourArea(cnt);
+                    // Sesuaikan minimal area untuk HP (resolusi mungkin beda)
+                    if (area > 1000 && area > maxArea) {
+                        maxArea = area;
+                        maxCntIndex = i;
+                    }
+                }
+
+                if (maxCntIndex != -1) {
+                    let cnt = contours.get(maxCntIndex);
+                    let rect = cv.boundingRect(cnt);
+
+                    // Gambar kotak hijau
+                    let point1 = new cv.Point(rect.x, rect.y);
+                    let point2 = new cv.Point(rect.x + rect.width, rect.y + rect.height);
+                    cv.rectangle(src, point1, point2, [0, 255, 0, 255], 3);
+
+                    // --- DETEKSI ISI ---
+                    let padX = parseInt(rect.width * 0.25);
+                    let padY = parseInt(rect.height * 0.25);
+                    
+                    if (rect.width > 2*padX && rect.height > 2*padY) {
+                        let roiRect = new cv.Rect(rect.x + padX, rect.y + padY, rect.width - 2*padX, rect.height - 2*padY);
+                        let roiSrc = src.roi(roiRect);
+                        
+                        // Gambar ROI kuning
+                        let pRoi1 = new cv.Point(rect.x + padX, rect.y + padY);
+                        let pRoi2 = new cv.Point(rect.x + rect.width - padX, rect.y + rect.height - padY);
+                        cv.rectangle(src, pRoi1, pRoi2, [255, 255, 0, 255], 2);
+
+                        // Edge Detection pada ROI
+                        let roiGray = new cv.Mat();
+                        cv.cvtColor(roiSrc, roiGray, cv.COLOR_RGBA2GRAY, 0);
+                        cv.Canny(roiGray, roiGray, 50, 150, 3, false);
+
+                        let whitePixels = cv.countNonZero(roiGray);
+                        let totalPixels = roiRect.width * roiRect.height;
+                        let ratio = whitePixels / totalPixels;
+
+                        let threshMessiness = 0.05; 
+                        
+                        // Menampilkan hasil
+                        if (ratio > threshMessiness) {
+                            statusText.innerText = "PENUH / BERISI";
+                            statusText.style.background = "#d32f2f"; // Merah
+                        } else {
+                            statusText.innerText = "KOSONG";
+                            statusText.style.background = "#388e3c"; // Hijau
+                        }
+                        roiSrc.delete(); roiGray.delete();
+                    }
+                } else {
+                    statusText.innerText = "Cari Tong Sampah...";
+                    statusText.style.background = "#333";
+                }
+
+                cv.imshow('canvasOutput', src);
+
+                src.delete(); hsv.delete(); mask.delete(); low.delete(); high.delete();
+                M.delete(); hierarchy.delete(); contours.delete();
+
+            } catch (err) {
+                console.log(err);
+            }
+
+            requestAnimationFrame(processVideo);
+        }
+    </script>
+</body>
+</html>
